@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "dripdrop",
+  "version": "${version}",
+  "name": "DripDrop",
+  "description": "Szybkie zrzucanie stalaktytow (pointed dripstone). Klawisz V = ON/OFF.",
+  "authors": ["you"],
+  "environment": "client",
+  "entrypoints": {
+    "client": ["pl.dripdrop.DripDropClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.4",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
