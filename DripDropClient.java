@@ -7,6 +7,10 @@ import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.enums.BlockHalf;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.widget.ButtonWidget;
+import net.minecraft.client.gui.widget.SliderWidget;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
@@ -25,16 +29,18 @@ import net.minecraft.util.math.Vec3d;
 import org.lwjgl.glfw.GLFW;
 
 /**
- * DripDrop - szybka petla zrzucania dripstone'a na JEDNEJ klapie.
+ * DripDrop - petla zrzucania dripstone'a na JEDNEJ klapie, z menu.
  *
- * Klawisz V wlacza mod i blokuje cel: klape, na ktora patrzysz (jesli nie
- * patrzysz na zadna - najblizsza drewniana klape w zasiegu). Ponowne V wylacza.
+ * Klawisz V otwiera menu:
+ *   - przycisk wlacz/wylacz auto-drip (cel = klapa, na ktora patrzyles w chwili
+ *     nacisniecia V, a jesli na zadna - najblizsza drewniana klapa w zasiegu),
+ *   - suwak predkosci (dripy na sekunde).
+ * Po zamknieciu menu (Esc / Gotowe) auto-drip dziala dalej.
  *
- * Co tick (bez zadnych przerw poza koniecznymi):
+ * Co tick:
  *   1. klapa otwarta dluzej niz CLOSE_AFTER_TICKS  -> zamknij,
  *   2. pod klapa powietrze                         -> poloz pointed dripstone,
  *   3. pod klapa wisi dripstone                    -> otworz klape (dripstone spada).
- * Wszystko w jednym ticku, jesli sie da.
  *
  * Mod caly czas kuca: dripstone kladzie z kucania (inaczej klik otwieralby
  * klape), a klape otwiera/zamyka PUSTA reka z pustego slotu paska.
@@ -46,17 +52,18 @@ public class DripDropClient implements ClientModInitializer {
 
 	/** Ile tickow klapa jest otwarta, zanim ja zamkniemy (dripstone musi zdazyc spasc). */
 	private static final int CLOSE_AFTER_TICKS = 3;
-	/** Najszybciej: co 3 ticki (ok. 6,7/s). Najwolniej: co 100 tickow (1 na 5 s). */
+	/** Najszybciej: co 3 ticki (ok. 6,7/s). Najwolniej: co 100 tickow (0,2/s). */
 	private static final int MIN_CYCLE = 3;
 	private static final int MAX_CYCLE = 100;
+	private static final double MIN_RATE = 0.2;
+	private static final double MAX_RATE = 6.7;
+	/** Po tylu tickach przestajemy sledzic klape, ktorej nie da sie zamknac. */
 
 	private static KeyBinding toggleKey;
-	private static KeyBinding fasterKey;
-	private static KeyBinding slowerKey;
-	/** Co ile tickow zaczynamy nowy drip (20 tickow = 1 s). Zmieniasz strzalkami w gore/w dol. */
-	private static int cycleTicks = 10;
 	private static boolean enabled = false;
 	private static BlockPos target = null;
+	/** Co ile tickow zaczynamy nowy drip (20 tickow = 1 s). Ustawiane suwakiem w menu. */
+	private static int cycleTicks = 10;
 	private static int ticks = 0;
 	private static int openedAt = -1000;
 	private static int lastMsg = -1000;
@@ -69,18 +76,6 @@ public class DripDropClient implements ClientModInitializer {
 				GLFW.GLFW_KEY_V,
 				"category.dripdrop"
 		));
-		fasterKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-				"key.dripdrop.faster",
-				InputUtil.Type.KEYSYM,
-				GLFW.GLFW_KEY_UP,
-				"category.dripdrop"
-		));
-		slowerKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
-				"key.dripdrop.slower",
-				InputUtil.Type.KEYSYM,
-				GLFW.GLFW_KEY_DOWN,
-				"category.dripdrop"
-		));
 		ClientTickEvents.END_CLIENT_TICK.register(DripDropClient::tick);
 	}
 
@@ -88,21 +83,9 @@ public class DripDropClient implements ClientModInitializer {
 		ticks++;
 
 		while (toggleKey.wasPressed()) {
-			if (enabled) {
-				disable(client, "DripDrop: OFF");
-			} else {
-				enable(client);
+			if (client.player != null && client.world != null && client.currentScreen == null) {
+				client.setScreen(new DripScreen(pickTarget(client)));
 			}
-		}
-
-		// Regulacja predkosci: strzalka w gore = szybciej, w dol = wolniej
-		while (fasterKey.wasPressed()) {
-			cycleTicks = Math.max(MIN_CYCLE, cycleTicks - (cycleTicks > 20 ? 5 : 1));
-			showSpeed(client);
-		}
-		while (slowerKey.wasPressed()) {
-			cycleTicks = Math.min(MAX_CYCLE, cycleTicks + (cycleTicks >= 20 ? 5 : 1));
-			showSpeed(client);
 		}
 
 		if (!enabled || target == null) return;
@@ -144,7 +127,7 @@ public class DripDropClient implements ClientModInitializer {
 			if (!isWoodenBottomTrapdoor(trapdoor) || trapdoor.get(Properties.OPEN)) return;
 		}
 
-		// odstep miedzy dripami (regulowany strzalkami)
+		// odstep miedzy dripami (suwak w menu)
 		if (ticks - openedAt < cycleTicks) return;
 
 		// 2) pod klapa: polozyc dripstone, jesli jest puste miejsce
@@ -177,46 +160,34 @@ public class DripDropClient implements ClientModInitializer {
 
 	// ------------------------------------------------------------------ cel
 
-	private static void showSpeed(MinecraftClient client) {
-		if (client.player != null) {
-			client.player.sendMessage(Text.literal(
-					"DripDrop: " + String.format("%.1f", 20.0 / cycleTicks) + " dripa/s (co " + cycleTicks + " tickow)"), true);
-		}
-	}
-
-	private static void enable(MinecraftClient client) {
+	/** Klapa, na ktora patrzysz, a jesli na zadna - najblizsza w zasiegu (albo null). */
+	private static BlockPos pickTarget(MinecraftClient client) {
 		ClientPlayerEntity player = client.player;
 		ClientWorld world = client.world;
-		if (player == null || world == null) return;
+		if (player == null || world == null) return null;
 
-		BlockPos found = null;
-
-		// klapa, na ktora patrzysz
 		if (client.crosshairTarget instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK) {
 			if (isWoodenBottomTrapdoor(world.getBlockState(hit.getBlockPos()))) {
-				found = hit.getBlockPos();
+				return hit.getBlockPos();
 			}
 		}
-		// albo najblizsza w zasiegu
-		if (found == null) {
-			found = findNearestTrapdoor(player, world);
-		}
-		if (found == null) {
-			player.sendMessage(Text.literal("DripDrop: najedz celownikiem na drewniana klape (dolna polowa bloku)"), true);
-			return;
-		}
+		return findNearestTrapdoor(player, world);
+	}
 
-		target = found;
+	private static void enableTarget(MinecraftClient client, BlockPos pos) {
+		target = pos;
 		openedAt = -1000;
 		enabled = true;
-		player.sendMessage(Text.literal("DripDrop: ON  klapa " + found.getX() + " " + found.getY() + " " + found.getZ()), true);
+		if (client.player != null) {
+			client.player.sendMessage(Text.literal("DripDrop: ON  klapa " + pos.getX() + " " + pos.getY() + " " + pos.getZ()), true);
+		}
 	}
 
 	private static void disable(MinecraftClient client, String msg) {
 		enabled = false;
 		target = null;
 		client.options.sneakKey.setPressed(false);
-		if (client.player != null) {
+		if (msg != null && client.player != null) {
 			client.player.sendMessage(Text.literal(msg), true);
 		}
 	}
@@ -246,6 +217,98 @@ public class DripDropClient implements ClientModInitializer {
 			}
 		}
 		return best;
+	}
+
+	// ------------------------------------------------------------------ menu
+
+	private static class DripScreen extends Screen {
+		private final BlockPos pending;
+		private ButtonWidget toggleButton;
+
+		DripScreen(BlockPos pending) {
+			super(Text.literal("DripDrop"));
+			this.pending = pending;
+		}
+
+		@Override
+		protected void init() {
+			int cx = this.width / 2;
+			int cy = this.height / 2;
+
+			toggleButton = ButtonWidget.builder(toggleLabel(), b -> onToggle())
+					.dimensions(cx - 100, cy - 30, 200, 20)
+					.build();
+			addDrawableChild(toggleButton);
+
+			addDrawableChild(new SpeedSlider(cx - 100, cy, 200, 20));
+
+			addDrawableChild(ButtonWidget.builder(Text.literal("Gotowe"), b -> this.close())
+					.dimensions(cx - 100, cy + 30, 200, 20)
+					.build());
+		}
+
+		private Text toggleLabel() {
+			return Text.literal("Auto-drip: " + (enabled ? "WLACZONY" : "WYLACZONY"));
+		}
+
+		private void onToggle() {
+			MinecraftClient client = MinecraftClient.getInstance();
+			if (enabled) {
+				disable(client, "DripDrop: OFF");
+			} else if (pending != null) {
+				enableTarget(client, pending);
+			}
+			toggleButton.setMessage(toggleLabel());
+		}
+
+		@Override
+		public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+			super.render(context, mouseX, mouseY, delta);
+			int cx = this.width / 2;
+			int cy = this.height / 2;
+
+			context.drawCenteredTextWithShadow(this.textRenderer, this.title, cx, cy - 70, 0xFFFFFF);
+
+			BlockPos shown = (enabled && target != null) ? target : pending;
+			Text info = shown != null
+					? Text.literal("Klapa: " + shown.getX() + " " + shown.getY() + " " + shown.getZ())
+					: Text.literal("Brak klapy - najedz na klape i nacisnij V");
+			context.drawCenteredTextWithShadow(this.textRenderer, info, cx, cy - 50, 0xAAAAAA);
+		}
+
+		@Override
+		public boolean shouldPause() {
+			return false;
+		}
+	}
+
+	/** Suwak: lewo = wolno (0,2/s), prawo = szybko (6,7/s). */
+	private static class SpeedSlider extends SliderWidget {
+		SpeedSlider(int x, int y, int width, int height) {
+			super(x, y, width, height, Text.empty(), rateToSlider(20.0 / cycleTicks));
+			updateMessage();
+		}
+
+		@Override
+		protected void updateMessage() {
+			setMessage(Text.literal("Predkosc: " + String.format("%.1f", sliderToRate(this.value)) + " dripa/s"));
+		}
+
+		@Override
+		protected void applyValue() {
+			double rate = sliderToRate(this.value);
+			cycleTicks = Math.max(MIN_CYCLE, Math.min(MAX_CYCLE, (int) Math.round(20.0 / rate)));
+		}
+	}
+
+	private static double sliderToRate(double value) {
+		double rate = MIN_RATE + value * (MAX_RATE - MIN_RATE);
+		return Math.round(rate * 10.0) / 10.0;
+	}
+
+	private static double rateToSlider(double rate) {
+		double v = (rate - MIN_RATE) / (MAX_RATE - MIN_RATE);
+		return Math.max(0.0, Math.min(1.0, v));
 	}
 
 	// ------------------------------------------------------------------ pomocnicze
