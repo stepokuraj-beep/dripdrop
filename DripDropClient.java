@@ -296,3 +296,4 @@ public class DripDropClient implements ClientModInitializer {
 		}
 	}
 }
+
